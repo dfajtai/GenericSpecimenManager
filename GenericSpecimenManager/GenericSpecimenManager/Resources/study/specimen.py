@@ -44,6 +44,7 @@ class GenericSpecimen:
         self.node_dict = {}
         self.writeable = {}
         self.segmentation_node = None
+        self._segment_file_voxels = {}   # segment name -> non-zero voxels of its label file; checked again once all segments are built (see _warn_lost_voxels)
         self.markups_node = None
         self.volume_rendering_nodes = []
         self.volume_rendering_roi = []
@@ -144,6 +145,14 @@ class GenericSpecimen:
         preset = self.cfg.presets.get(img_cfg.preset) if img_cfg.preset else None
         return merge_image_overrides(self.cfg.defaults.image, preset, img_cfg)
 
+    def _why_no_csv_value(self, column):
+        """Plain-language reason why `column` (a csv_column of the config) gave no file path for this specimen: none is set, the column is not in the preseg CSV at all (the real columns are listed - the usual cause is a misspelt or renamed column), or its cell is empty for this specimen."""
+        if not column:
+            return "no csv_column is set"
+        if column not in self.preseg_info:
+            return f"column '{column}' is not in the preseg CSV (its columns: {', '.join(self.preseg_info) or 'none'})"
+        return f"column '{column}' is empty for specimen {self.label}"
+
     def resolve_image_path(self, img_cfg: ImageConfig):
         """Turn an already-merged ImageConfig into an absolute file path: its csv_column's value if present and non-empty, else path_pattern.format(...), else raise (caller decides whether that's fatal via 'required')."""
         if img_cfg.csv_column and self.preseg_info.get(img_cfg.csv_column):
@@ -151,7 +160,7 @@ class GenericSpecimen:
         elif img_cfg.path_pattern:
             rel = self._format(img_cfg.path_pattern, {"name": img_cfg.name}, f"image '{img_cfg.name}' path_pattern")
         else:
-            raise ValueError(f"Cannot resolve path for image '{img_cfg.name}': no csv_column value and no path_pattern given")
+            raise ValueError(f"Cannot resolve path for image '{img_cfg.name}': {self._why_no_csv_value(img_cfg.csv_column)}, and no path_pattern is given")
         return self._to_abs(rel)
 
     def _resolve_color_node(self, name_or_id):
@@ -233,24 +242,29 @@ class GenericSpecimen:
         if source == "empty":
             self._add_empty_segment(segmentation_node, name, reference_volume_node, color)
             return
+        reason = None
         try:
             path = self.resolve_segment_path(self.cfg.segmentation, seg_def)
-        except Exception:
-            path = None
+        except Exception as e:   # e.g. a path_pattern naming a column this specimen lacks - say so instead of hiding it
+            path, reason = None, str(e)
         if path is None:
-            logger.warning(f"[GenericSpecimen] segment '{name}': no path resolvable, creating empty segment instead")
+            reason = reason or f"{self._why_no_csv_value(seg_def.csv_column)}, and no path_pattern is given"
+            logger.warning(f"[GenericSpecimen] segment '{name}': no label file path ({reason}), creating an empty segment instead")
             self._add_empty_segment(segmentation_node, name, reference_volume_node, color)
             return
         try:
             mask_node = slicer.util.loadLabelVolume(path)
             if ensure_integer_labelmap(mask_node):
                 logger.info(f"[GenericSpecimen] segment '{name}': label image '{path}' was not an integer type, converted to short")
+            file_voxels, label_values = self._count_label_voxels(mask_node)
             img = slicer.modules.segmentations.logic().CreateOrientedImageDataFromVolumeNode(mask_node)
             if color:
                 segmentation_node.AddSegmentFromBinaryLabelmapRepresentation(img, name, color)
             else:
                 segmentation_node.AddSegmentFromBinaryLabelmapRepresentation(img, name)
             slicer.mrmlScene.RemoveNode(mask_node)
+            segment_id = segmentation_node.GetSegmentation().GetSegmentIdBySegmentName(name)
+            self._report_segment_created(segmentation_node, segment_id, name, path, file_voxels, label_values)
         except Exception:
             logger.warning(f"[GenericSpecimen] unable to load segment image '{path}', creating empty segment '{name}'")
             self._add_empty_segment(segmentation_node, name, reference_volume_node, color)
@@ -296,6 +310,53 @@ class GenericSpecimen:
             if self.segmentation_node is not None:
                 self.segmentation_node.SetHideFromEditors(True)
 
+    def _count_label_voxels(self, mask_node):
+        """(non-zero voxel count, sorted non-zero label values) of a loaded label image, or (None, []) if it cannot be read. Never raises: this only feeds the load feedback and must not stop the load."""
+        try:
+            import numpy as np
+            array = slicer.util.arrayFromVolume(mask_node)
+            return int(np.count_nonzero(array)), [int(v) for v in np.unique(array) if v != 0]
+        except Exception as e:
+            logger.warning(f"[GenericSpecimen] could not inspect a label image ({e})")
+            return None, []
+
+    def _segment_voxels(self, segmentation_node, segment_id):
+        """Voxel count of one segment in the segmentation, or None if it cannot be read. `arrayFromSegmentBinaryLabelmap` is Slicer's own helper (not run here, flagged as unverified); never raises."""
+        try:
+            import numpy as np
+            array = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation_node, segment_id)
+            return 0 if array is None else int(np.count_nonzero(array))
+        except Exception as e:
+            logger.warning(f"[GenericSpecimen] could not count the voxels of a segment ({e})")
+            return None
+
+    def _report_segment_created(self, segmentation_node, segment_id, name, path, file_voxels, label_values):
+        """The load feedback for one segment built from a label file: ONE line when it went fine (the file, its non-zero voxel count, the segment's name), a warning when the segmentation holds a different number of voxels than the file, or when the file has SEVERAL label values (a segment is binary, so a multi-label file does not become one segment per label). The count is also remembered for _warn_lost_voxels."""
+        if file_voxels is None:
+            return
+        self._segment_file_voxels[name] = file_voxels
+        in_segmentation = self._segment_voxels(segmentation_node, segment_id)
+        extra = f", label values {label_values[:8]}" if len(label_values) > 1 else ""
+        if in_segmentation is not None and in_segmentation != file_voxels:
+            logger.warning(f"[GenericSpecimen] segment '{name}' created from '{path}', but the segmentation holds {in_segmentation} of its {file_voxels} non-zero voxels{extra}")
+        elif extra:
+            logger.warning(f"[GenericSpecimen] segment '{name}' created from '{path}' ({file_voxels} non-zero voxels){extra} - a segment is binary, check the label values")
+        else:
+            logger.info(f"[GenericSpecimen] segment '{name}' created from '{path}' ({file_voxels} non-zero voxels)")
+
+    def _warn_lost_voxels(self, segmentation_node):
+        """Once every segment is built: warn for each file-built segment that has fewer voxels than right after its own import (a later, overlapping segment took them). Silent when nothing was lost."""
+        segmentation = segmentation_node.GetSegmentation()
+        for i in range(segmentation.GetNumberOfSegments()):
+            segment_id = segmentation.GetNthSegmentID(i)
+            name = segmentation.GetSegment(segment_id).GetName()
+            expected = self._segment_file_voxels.get(name)
+            if expected is None:
+                continue
+            count = self._segment_voxels(segmentation_node, segment_id)
+            if count is not None and count != expected:
+                logger.warning(f"[GenericSpecimen] segment '{name}' has {count} of its {expected} voxels once all segments are built - an overlapping segment took the rest")
+
     def _load_segmentation(self, seg_cfg: SegmentationConfig):
         """Load this specimen's segmentation file if it already exists on disk, otherwise build a fresh vtkMRMLSegmentationNode from segmentation.segments[]."""
         out_path = self.segmentation_out_path()
@@ -314,9 +375,11 @@ class GenericSpecimen:
             seg_node.CreateDefaultDisplayNodes()
             if ref_node is not None:
                 seg_node.SetReferenceImageGeometryParameterFromVolumeNode(ref_node)
+            self._segment_file_voxels = {}
             for seg_def in seg_cfg.segments:
                 self._build_segment(seg_def, seg_node, ref_node)
             seg_node.SetName("Segmentation")
+            self._warn_lost_voxels(seg_node)
 
         self.segmentation_node = seg_node
         self.writeable["__segmentation__"] = out_path

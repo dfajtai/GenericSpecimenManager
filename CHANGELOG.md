@@ -4,6 +4,11 @@ Newest first, one line per change. The day-by-day development log with the reaso
 [archive](changelog/archive-2026-09-to-11-09.md));
 planned work is in the [roadmap](docs/roadmap.md).
 
+## 2026-11-30
+
+- Clearer message when an image or a segment gets no file path: it now says whether the `csv_column` is missing from the preseg CSV (listing the real columns) or empty for the specimen, or why a `path_pattern` failed.
+- New: when a segmentation is built from label files, the console shows one line per segment (the file, its non-zero voxel count, the segment's name) and warns when the segment holds fewer voxels than the file, when a later overlapping segment took voxels, or when the file has several label values.
+
 ## 2026-11-23
 
 - Fix: `{index}` in the report patterns no longer brings its own underscore - `report_{index}.csv` gave `report__01.csv`, now `report_01.csv`. The counter (`01`, `02`, ...) takes exactly the place of the placeholder.
